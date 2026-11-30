@@ -150,6 +150,8 @@ test('guide lists the tokenhunt commands instead of tok when no slayer-cli chann
         ->assertSee('tokenhunt alias TARGET', escape: false)
         ->assertSee('tokenhunt usage show|refresh', escape: false)
         ->assertSee('tokenhunt sync')
+        ->assertSee('DEAD')
+        ->assertSee('never adds a slot')
         ->assertSee('tokenhunt route install|remove|status', escape: false)
         ->assertSee('tokenhunt setup --dry-run')
         ->assertSee('--account EMAIL', escape: false)

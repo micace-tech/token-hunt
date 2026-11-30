@@ -39,7 +39,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 DEFAULT_NS = "token_hunt"
 KEYCHAIN_SERVICE = "Claude Code-credentials"
 OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
@@ -62,6 +62,10 @@ def token_url():
 
 class Fail(Exception):
     pass
+
+
+class RefreshRejected(Fail):
+    """Anthropic refused the refresh token: the account needs a new login."""
 
 
 # --------------------------------------------------------------- paths & io
@@ -177,7 +181,7 @@ def refresh_tokens(refresh_token):
         "scope": " ".join(REFRESH_SCOPES),
     })
     if status in (400, 401):
-        raise Fail("Anthropic rejected the refresh token (needs a new login)")
+        raise RefreshRejected("Anthropic rejected the refresh token (needs a new login)")
     if status == 429:
         raise Fail("rate limited by Anthropic, try again shortly")
     if status != 200 or "access_token" not in payload:
@@ -279,7 +283,8 @@ def route_list_path(ns):
 
 def write_route_list(ns, store):
     """One lowercase email per line: what the hook greps to route events."""
-    emails = sorted({(s.get("email") or "").lower() for s in store["slots"] if s.get("email")})
+    emails = sorted({(s.get("email") or "").lower() for s in store["slots"]
+                     if s.get("email") and not s.get("implicit")})
     write_private(route_list_path(ns), "".join(e + "\n" for e in emails))
 
 
@@ -343,8 +348,11 @@ def is_expired(expires_ms):
     return int(expires_ms or 0) <= int(time.time() * 1000) + EXPIRY_SKEW_MS
 
 
-def capture_live(ns, store, create=True):
+def capture_live(ns, store, create=True, implicit=False):
     """Store the live login's tokens in their slot (creating one if new).
+
+    A slot created with implicit=True was saved only so a switch cannot lose
+    the login; it is not reported to this hub until `tokenhunt add` claims it.
 
     Returns the slot, or None when there is no live login or its owner cannot
     be determined. Never discards a login it cannot identify.
@@ -383,7 +391,7 @@ def capture_live(ns, store, create=True):
     for slot in store["slots"]:
         if same_account(slot, identity):
             slot.update(access_token=live["accessToken"], refresh_token=live.get("refreshToken", slot["refresh_token"]),
-                        expires_at=int(live.get("expiresAt") or 0))
+                        expires_at=int(live.get("expiresAt") or 0), dead=False)
             for key in ("org_uuid", "org_name", "org_type", "rate_tier", "account_uuid"):
                 slot[key] = identity.get(key) or slot.get(key)
             return slot
@@ -392,6 +400,8 @@ def capture_live(ns, store, create=True):
     slot = slot_from_tokens(live["accessToken"], live.get("refreshToken"), live.get("expiresAt"),
                             live.get("scopes"), identity)
     slot["name"] = unique_name(store, (identity.get("email") or "account").split("@")[0])
+    if implicit:
+        slot["implicit"] = True
     store["slots"].append(slot)
     return slot
 
@@ -425,10 +435,15 @@ def ensure_fresh(slot, is_active):
         return True
     if is_active:
         return False
-    fresh = refresh_tokens(slot["refresh_token"])
+    try:
+        fresh = refresh_tokens(slot["refresh_token"])
+    except RefreshRejected:
+        slot["dead"] = True
+        raise
     slot["access_token"] = fresh["access_token"]
     slot["refresh_token"] = fresh.get("refresh_token") or slot["refresh_token"]
     slot["expires_at"] = int(time.time() * 1000) + int(fresh.get("expires_in", 28800)) * 1000
+    slot["dead"] = False
     return True
 
 
@@ -480,9 +495,32 @@ def plan_of(slot):
 
 
 def slot_state(slot, store):
+    if slot.get("dead"):
+        return "DEAD"
     if store["active"] == slot["name"]:
         return "ACTIVE"
     return "READY" if not is_expired(slot["expires_at"]) else "STALE"
+
+
+STALE_USAGE_SECONDS = 3600
+
+
+def usage_age(usage):
+    """Seconds since the numbers were fetched, or None when never."""
+    fetched = (usage or {}).get("fetched_at")
+    return None if not fetched else max(0, int(time.time() - fetched))
+
+
+def fmt_age(seconds):
+    if seconds is None:
+        return "-"
+    if seconds < 60:
+        return "<1m"
+    if seconds < 3600:
+        return "%dm" % (seconds // 60)
+    if seconds < 86400:
+        return "%dh" % (seconds // 3600)
+    return "%dd" % (seconds // 86400)
 
 
 # ------------------------------------------------------------ command impl
@@ -509,7 +547,8 @@ def cmd_list(args):
         write_route_list(args.ns, store)
     if args.json:
         safe = [{k: v for k, v in dict(s, index=i + 1, state=slot_state(s, store),
-                                       active=store["active"] == s["name"]).items()
+                                       active=store["active"] == s["name"],
+                                       usage_age_seconds=usage_age(s.get("usage"))).items()
                  if k not in ("access_token", "refresh_token")}
                 for i, s in enumerate(store["slots"])]
         print(json.dumps({"active": store["active"], "slots": safe}, indent=2))
@@ -517,13 +556,22 @@ def cmd_list(args):
     if not store["slots"]:
         print("No slots yet. Log in with Claude Code, then: tokenhunt add NAME")
         return 0
-    print(" %-3s %-14s %-30s %-8s %-7s %-5s %-5s %s" % ("#", "NAME", "EMAIL", "PLAN", "STATE", "5H", "7D", "RESET(7d)"))
+    print(" %-3s %-14s %-30s %-8s %-7s %-5s %-5s %-9s %s" % ("#", "NAME", "EMAIL", "PLAN", "STATE", "5H", "7D", "RESET(7d)", "AGE"))
+    any_implicit = False
     for i, slot in enumerate(store["slots"], 1):
         usage = slot.get("usage") or {}
-        name = slot["name"] + ("/" + slot["alias"] if slot.get("alias") else "")
-        print(" %-3d %-14s %-30s %-8s %-7s %-5s %-5s %s" % (
+        age = usage_age(usage)
+        old = age is not None and age > STALE_USAGE_SECONDS
+        any_implicit = any_implicit or bool(slot.get("implicit"))
+        name = slot["name"] + ("/" + slot["alias"] if slot.get("alias") else "") + ("*" if slot.get("implicit") else "")
+        print(" %-3d %-14s %-30s %-8s %-7s %-5s %-5s %-9s %s" % (
             i, name[:14], (slot.get("email") or "?")[:30], plan_of(slot), slot_state(slot, store),
-            fmt_pct(usage.get("util_5h")), fmt_pct(usage.get("util_7d")), fmt_reset(usage.get("reset_7d"))))
+            fmt_pct(usage.get("util_5h")), fmt_pct(usage.get("util_7d")),
+            "-" if old else fmt_reset(usage.get("reset_7d")), fmt_age(age)))
+    if any_implicit:
+        print("\n* saved automatically when you switched; not reported to this hub (tokenhunt add NAME to claim it)")
+    if any(slot.get("dead") for slot in store["slots"]):
+        print("DEAD = Anthropic rejected the refresh token: that account needs a new login (ask an admin to Reissue).")
     label = live_label_email()
     active = next((s for s in store["slots"] if s["name"] == store["active"]), None)
     if active and label and label.lower() != (active.get("email") or "").lower():
@@ -546,6 +594,7 @@ def cmd_add(args):
     slot = capture_live(args.ns, store, create=True)
     if slot is None:
         raise Fail("no identifiable Claude login to save. Log in with Claude Code first.")
+    slot.pop("implicit", None)
     if args.name:
         if args.name.lower() != slot["name"].lower():
             if any(s["name"].lower() == args.name.lower() for s in store["slots"] if s is not slot):
@@ -560,7 +609,7 @@ def cmd_add(args):
 def cmd_switch(args):
     store = load_store(args.ns)
     target = find_slot(store, args.target)
-    outgoing = capture_live(args.ns, store, create=True)
+    outgoing = capture_live(args.ns, store, create=True, implicit=True)
     if outgoing is None and read_live() is not None and not args.force:
         raise Fail("the current Claude login cannot be identified, so switching could lose it. "
                    "Run `tokenhunt add NAME` first, or pass --force.")
@@ -570,6 +619,12 @@ def cmd_switch(args):
         save_store(args.ns, store)
         print("%s is already active" % target["name"])
         return 0
+    try:
+        ensure_fresh(target, False)
+    except Fail as error:
+        save_store(args.ns, store)          # keep the outgoing login and any DEAD mark
+        if not args.force:
+            raise Fail("%s: %s. Not switching; pass --force to write it anyway." % (target["name"], error))
     where, labelled = activate(args.ns, store, target)
     save_store(args.ns, store)
     print("switched to %s (%s) -> %s" % (target["name"], target.get("email"), where))
@@ -582,11 +637,14 @@ def cmd_switch(args):
 def cmd_remove(args):
     store = load_store(args.ns)
     target = find_slot(store, args.target)
-    if store["active"] == target["name"]:
-        raise Fail("%r is the active slot; switch to another one first" % target["name"])
+    was_active = store["active"] == target["name"]
     store["slots"].remove(target)
+    if was_active:
+        store["active"] = None
     save_store(args.ns, store)
     print("removed %s" % target["name"])
+    if was_active:
+        print("it was the active slot: the Claude Code login itself is unchanged")
     return 0
 
 
@@ -624,9 +682,10 @@ def cmd_usage(args):
 
 def cmd_sync(args):
     store = load_store(args.ns)
-    slot = capture_live(args.ns, store, create=True)
+    slot = capture_live(args.ns, store, create=False)
     if slot is None:
-        raise Fail("no identifiable live Claude login")
+        raise Fail("the live Claude login is not one of your slots (or cannot be identified). "
+                   "Use `tokenhunt add NAME` to save it.")
     changed = []
     if store["active"] != slot["name"]:
         store["active"] = slot["name"]
@@ -691,7 +750,7 @@ def cmd_setup(args):
         return 1
 
     store = load_store(args.ns)
-    saved = capture_live(args.ns, store, create=True)
+    saved = capture_live(args.ns, store, create=True, implicit=True)
     if saved is None and read_live() is not None and not args.force:
         raise Fail("The current Claude login cannot be identified, so it could not be saved. "
                    "Run `tokenhunt add NAME` first, or pass --force to replace it anyway.")
@@ -708,7 +767,8 @@ def cmd_setup(args):
     new_slot = slot_from_tokens(access, refresh, expires_ms, None, identity)
     existing = next((s for s in store["slots"] if same_account(s, identity)), None)
     if existing is not None:
-        existing.update({k: new_slot[k] for k in ("access_token", "refresh_token", "expires_at")})
+        existing.update({k: new_slot[k] for k in ("access_token", "refresh_token", "expires_at")}, dead=False)
+        existing.pop("implicit", None)
         new_slot = existing
     else:
         new_slot["name"] = unique_name(store, (identity.get("email") or "account").split("@")[0])
@@ -886,7 +946,7 @@ def build_parser():
     parser = argparse.ArgumentParser(prog="tokenhunt", description=__doc__.split("\n")[0])
     parser.add_argument("--ns", default=os.environ.get("TOKENHUNT_NS", DEFAULT_NS))
     parser.add_argument("--base", default="")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command")
 
     sub.add_parser("status")
     listing = sub.add_parser("list")
@@ -925,6 +985,8 @@ COMMANDS = {"status": cmd_status, "list": cmd_list, "current": cmd_current, "add
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    if args.command is None:
+        args.command, args.json = "list", False
     try:
         return COMMANDS[args.command](args)
     except Fail as error:
