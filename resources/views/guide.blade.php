@@ -119,8 +119,8 @@
     $tokenhuntTasks = [
         [
             'q' => 'See all your accounts',
-            'cmd' => 'tokenhunt list  [--json]',
-            'desc' => "Prints every account slot with its plan, state and the 5h/7d usage from the last refresh. The AGE column says how old those numbers are, and numbers older than an hour hide the reset time so they are not mistaken for live ones. A <code>DEAD</code> state means Anthropic rejected that slot's refresh token: the account needs a new login (ask an admin to Reissue). A <code>*</code> after a name marks a slot saved automatically when you switched; it is not reported to this hub until you claim it with <code>tokenhunt add</code>. Typing <code>tokenhunt</code> alone does the same as <code>list</code>. <code>--json</code> prints the data for scripts (tokens are never included). Slots live in <code>~/.config/{$namespace}/accounts.json</code>.",
+            'cmd' => 'tokenhunt list  [--all] [--json]',
+            'desc' => "Prints every account slot with its plan, state and the 5h/7d usage from the last refresh. The AGE column says how old those numbers are, and numbers older than an hour hide the reset time so they are not mistaken for live ones. A <code>DEAD</code> state means Anthropic rejected that slot's refresh token: the account needs a new login (ask an admin to Reissue). By default only the accounts this hub owns are listed. A login that was saved automatically when you switched (so you can switch back) is hidden and counted in a note below the table; <code>--all</code> shows it with a <code>*</code>, and <code>tokenhunt add</code> claims it as one of yours. Typing <code>tokenhunt</code> alone does the same as <code>list</code>. <code>--json</code> prints the data for scripts (tokens are never included). Slots live in <code>~/.config/{$namespace}/accounts.json</code>.",
             'example' => "tokenhunt list\ntokenhunt list --json",
             'tip' => "Full name: <code>tokenhunt-{$namespace}</code>. The short <code>tokenhunt</code> link is only created when that name is free, so it never replaces another hub's command.",
         ],
