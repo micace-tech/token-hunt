@@ -306,8 +306,7 @@ class SlotHygieneTest(Harness):
         self.assertEqual(self.route_list(), ["b@x.com"])
         a = self.slot("a@x.com")
         self.assertTrue(a.get("implicit"))
-        listing = self.run_cli("list").stdout
-        self.assertIn("*", listing)
+        self.assertIn("*", self.run_cli("list", "--all").stdout)
 
     def test_adding_an_account_explicitly_makes_it_a_hub_account(self):
         self.run_cli("setup", "--yes")
@@ -461,6 +460,70 @@ class BackTest(Harness):
         self.run_cli("setup", "--yes")
         data = json.loads(self.run_cli("list", "--json").stdout)
         self.assertEqual(data["previous"], self.slot("a@x.com")["name"])
+
+
+class ListOwnTest(Harness):
+    """The table shows the accounts this hub owns; saved logins are summarised."""
+
+    def rows(self, *args):
+        out = self.run_cli("list", *args).stdout
+        return [l for l in out.splitlines() if "@" in l and not l.startswith("*")]
+
+    def test_the_default_table_hides_logins_saved_automatically(self):
+        self.run_cli("setup", "--yes")                    # B owned; A saved implicitly
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertIn("b@x.com", rows[0])
+        self.assertNotIn("a@x.com", "\n".join(rows))
+
+    def test_it_says_how_many_are_hidden_and_how_to_see_them(self):
+        self.run_cli("setup", "--yes")
+        out = self.run_cli("list").stdout
+        self.assertIn("1 saved login hidden", out)
+        self.assertIn("list --all", out)
+
+    def test_all_shows_everything_with_the_marker(self):
+        self.run_cli("setup", "--yes")
+        out = self.run_cli("list", "--all").stdout
+        self.assertEqual(len(self.rows("--all")), 2)
+        self.assertIn("a@x.com", out)
+        self.assertIn("*", out)
+        self.assertNotIn("hidden", out)
+
+    def test_a_hidden_active_login_is_still_called_out(self):
+        self.run_cli("setup", "--yes")
+        self.run_cli("back")                              # A (hidden) is live again
+        out = self.run_cli("list").stdout
+        self.assertIn("live login", out)
+        self.assertIn("a@x.com", out)
+
+    def test_with_only_hidden_logins_the_table_explains_it(self):
+        self.run_cli("setup", "--yes")
+        self.run_cli("remove", self.slot("b@x.com")["name"])
+        out = self.run_cli("list").stdout
+        self.assertIn("No accounts of its own", out)
+        self.assertIn("1 saved login hidden", out)
+
+    def test_nothing_is_hidden_when_every_slot_is_explicit(self):
+        self.run_cli("add", "base")
+        out = self.run_cli("list").stdout
+        self.assertNotIn("hidden", out)
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_json_still_returns_every_slot_and_marks_the_saved_ones(self):
+        self.run_cli("setup", "--yes")
+        data = json.loads(self.run_cli("list", "--json").stdout)
+        by_email = {s["email"]: s for s in data["slots"]}
+        self.assertEqual(sorted(by_email), ["a@x.com", "b@x.com"])
+        self.assertTrue(by_email["a@x.com"]["implicit"])
+        self.assertFalse(by_email["b@x.com"].get("implicit", False))
+
+    def test_switch_and_back_still_work_with_a_hidden_slot(self):
+        self.run_cli("setup", "--yes")
+        self.assertEqual(self.run_cli("switch", self.slot("a@x.com")["name"]).returncode, 0)
+        self.assertEqual(self.read_live()["accessToken"], "AT_A")
+        self.assertEqual(self.run_cli("back").returncode, 0)
+        self.assertEqual(self.read_live()["accessToken"], "AT_B")
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "needs jq and bash")

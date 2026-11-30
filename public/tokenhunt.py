@@ -11,7 +11,7 @@ Exactly one slot is live: its tokens sit where Claude Code reads its login.
 
 Commands:
   status                   local configuration
-  list [--json]            every slot with plan and 5h/7d usage
+  list [--all] [--json]    the accounts this hub owns, with plan and 5h/7d usage
   current                  the active slot
   add NAME                 save the Claude login that is active right now
   switch TARGET            make a slot the live Claude Code login
@@ -40,7 +40,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 DEFAULT_NS = "token_hunt"
 KEYCHAIN_SERVICE = "Claude Code-credentials"
 OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
@@ -558,21 +558,31 @@ def cmd_list(args):
     if not store["slots"]:
         print("No slots yet. Log in with Claude Code, then: tokenhunt add NAME")
         return 0
-    print(" %-3s %-14s %-30s %-8s %-7s %-5s %-5s %-9s %s" % ("#", "NAME", "EMAIL", "PLAN", "STATE", "5H", "7D", "RESET(7d)", "AGE"))
-    any_implicit = False
-    for i, slot in enumerate(store["slots"], 1):
+    show_all = getattr(args, "all", False)
+    shown = [(i, s) for i, s in enumerate(store["slots"], 1) if show_all or not s.get("implicit")]
+    hidden = [s for s in store["slots"] if s.get("implicit")] if not show_all else []
+    if shown:
+        print(" %-3s %-14s %-30s %-8s %-7s %-5s %-5s %-9s %s" % ("#", "NAME", "EMAIL", "PLAN", "STATE", "5H", "7D", "RESET(7d)", "AGE"))
+    else:
+        print("No accounts of its own yet. An admin can provision one for you: tokenhunt setup")
+    for i, slot in shown:
         usage = slot.get("usage") or {}
         age = usage_age(usage)
         old = age is not None and age > STALE_USAGE_SECONDS
-        any_implicit = any_implicit or bool(slot.get("implicit"))
         name = slot["name"] + ("/" + slot["alias"] if slot.get("alias") else "") + ("*" if slot.get("implicit") else "")
         print(" %-3d %-14s %-30s %-8s %-7s %-5s %-5s %-9s %s" % (
             i, name[:14], (slot.get("email") or "?")[:30], plan_of(slot), slot_state(slot, store),
             fmt_pct(usage.get("util_5h")), fmt_pct(usage.get("util_7d")),
             "-" if old else fmt_reset(usage.get("reset_7d")), fmt_age(age)))
-    if any_implicit:
+    if show_all and any(s.get("implicit") for _, s in shown):
         print("\n* saved automatically when you switched; not reported to this hub (tokenhunt add NAME to claim it)")
-    if any(slot.get("dead") for slot in store["slots"]):
+    if hidden:
+        print("\n%d saved login%s hidden (they let you switch back; not reported to this hub). Show with: tokenhunt list --all"
+              % (len(hidden), "" if len(hidden) == 1 else "s"))
+        live = next((s for s in hidden if s["name"] == store["active"]), None)
+        if live:
+            print("The live login is %s (%s), one of the hidden ones." % (live.get("email"), live["name"]))
+    if any(slot.get("dead") for _, slot in shown):
         print("DEAD = Anthropic rejected the refresh token: that account needs a new login (ask an admin to Reissue).")
     label = live_label_email()
     active = next((s for s in store["slots"] if s["name"] == store["active"]), None)
@@ -972,6 +982,7 @@ def build_parser():
     sub.add_parser("status")
     listing = sub.add_parser("list")
     listing.add_argument("--json", action="store_true")
+    listing.add_argument("--all", action="store_true", help="also show logins saved automatically when switching")
     sub.add_parser("current")
     add = sub.add_parser("add")
     add.add_argument("name", nargs="?", default="")
