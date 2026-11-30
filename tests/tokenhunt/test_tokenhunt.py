@@ -401,6 +401,68 @@ class SlotHygieneTest(Harness):
         self.assertNotEqual(data["b@x.com"]["state"], "DEAD")
 
 
+class BackTest(Harness):
+    """`tokenhunt back` returns to the login that was live before the last switch."""
+
+    def set_slot(self, email, **fields):
+        path = os.path.join(self.home, ".config", "token_hunt", "accounts.json")
+        with open(path) as handle:
+            store = json.load(handle)
+        next(s for s in store["slots"] if s["email"] == email).update(fields)
+        with open(path, "w") as handle:
+            json.dump(store, handle)
+
+    def test_back_returns_to_the_login_that_setup_replaced(self):
+        self.run_cli("setup", "--yes")                    # A was live, B installed
+        self.assertEqual(self.read_live()["accessToken"], "AT_B")
+        result = self.run_cli("back")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("a@x.com", result.stdout)
+        self.assertEqual(self.read_live()["accessToken"], "AT_A")
+        self.assertEqual(self.label()["oauthAccount"]["emailAddress"], "a@x.com")
+
+    def test_back_twice_goes_forward_again(self):
+        self.run_cli("setup", "--yes")
+        self.run_cli("back")
+        result = self.run_cli("back")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.read_live()["accessToken"], "AT_B")
+
+    def test_back_remembers_the_account_left_by_a_plain_switch(self):
+        self.run_cli("add", "base")
+        self.run_cli("setup", "--yes")
+        self.run_cli("switch", "base")                    # leaves B
+        self.run_cli("back")                              # -> B again
+        self.assertEqual(self.label()["oauthAccount"]["emailAddress"], "b@x.com")
+
+    def test_back_without_history_says_so(self):
+        self.run_cli("add", "base")
+        result = self.run_cli("back")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("nothing to go back to", result.stderr)
+
+    def test_back_will_not_write_a_dead_token(self):
+        self.run_cli("setup", "--yes")                    # previous = A
+        self.set_slot("a@x.com", expires_at=PAST)         # unknown to the fake -> rejected
+        before = self.read_live()
+        result = self.run_cli("back")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("needs a new login", result.stderr)
+        self.assertEqual(self.read_live(), before)
+
+    def test_removing_the_previous_slot_forgets_it(self):
+        self.run_cli("setup", "--yes")
+        self.run_cli("remove", self.slot("a@x.com")["name"])
+        result = self.run_cli("back")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("nothing to go back to", result.stderr)
+
+    def test_list_json_reports_the_previous_slot(self):
+        self.run_cli("setup", "--yes")
+        data = json.loads(self.run_cli("list", "--json").stdout)
+        self.assertEqual(data["previous"], self.slot("a@x.com")["name"])
+
+
 @unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "needs jq and bash")
 class RoutingTest(unittest.TestCase):
     """The managed custom.sh blocks, executed by real bash like the hook does."""
