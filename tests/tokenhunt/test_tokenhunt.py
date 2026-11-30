@@ -86,7 +86,9 @@ class Fake(BaseHTTPRequestHandler):
         pass
 
 
-class TokenHuntTest(unittest.TestCase):
+class Harness(unittest.TestCase):
+    """Fake servers, a throwaway HOME and helpers. Holds no tests itself."""
+
     @classmethod
     def setUpClass(cls):
         cls.server = HTTPServer(("127.0.0.1", 0), Fake)
@@ -143,6 +145,9 @@ class TokenHuntTest(unittest.TestCase):
     def slot(self, email):
         return next(s for s in self.store()["slots"] if s["email"] == email)
 
+
+
+class TokenHuntTest(Harness):
     # tests -----------------------------------------------------------------
     def test_add_saves_the_live_login_as_the_active_slot(self):
         result = self.run_cli("add", "base")
@@ -237,14 +242,14 @@ class TokenHuntTest(unittest.TestCase):
         self.assertIn(" 40%", result.stdout)
         self.assertEqual(self.slot("a@x.com")["usage"]["util_7d"], 41)
 
-    def test_remove_refuses_the_active_slot(self):
+    def test_remove_deletes_any_slot_including_the_active_one(self):
         self.run_cli("setup", "--yes")
-        active = self.store()["active"]
-        refused = self.run_cli("remove", active)
-        self.assertNotEqual(refused.returncode, 0)
         other = self.slot("a@x.com")["name"]
         self.assertEqual(self.run_cli("remove", other).returncode, 0)
         self.assertEqual(len(self.store()["slots"]), 1)
+        active = self.store()["active"]
+        self.assertEqual(self.run_cli("remove", active).returncode, 0)
+        self.assertEqual(self.store()["slots"], [])
 
     def test_sync_repairs_a_stale_label(self):
         self.run_cli("add", "base")
@@ -264,6 +269,136 @@ class TokenHuntTest(unittest.TestCase):
         result = self.run_cli("setup", "--yes")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("rejected the hook token", result.stderr)
+
+
+class SlotHygieneTest(Harness):
+    """Slots must reflect accounts the user chose, and dead tokens must show."""
+
+    def route_list(self):
+        path = os.path.join(self.home, ".config", "token_hunt", "route-accounts")
+        with open(path) as handle:
+            return handle.read().split()
+
+    def set_slot(self, email, **fields):
+        store = self.store()
+        slot = next(s for s in store["slots"] if s["email"] == email)
+        slot.update(fields)
+        with open(os.path.join(self.home, ".config", "token_hunt", "accounts.json"), "w") as handle:
+            json.dump(store, handle)
+
+    def list_json(self):
+        return json.loads(self.run_cli("list", "--json").stdout)
+
+    # -- no silent slot creation ------------------------------------------
+    def test_sync_does_not_add_the_live_login_as_a_slot(self):
+        result = self.run_cli("sync")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("tokenhunt add", result.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".config", "token_hunt", "accounts.json")))
+
+    def test_usage_refresh_does_not_add_the_live_login_as_a_slot(self):
+        self.run_cli("usage", "refresh")
+        path = os.path.join(self.home, ".config", "token_hunt", "accounts.json")
+        self.assertTrue(not os.path.exists(path) or self.store()["slots"] == [])
+
+    def test_the_login_saved_while_switching_is_not_reported_to_this_hub(self):
+        self.run_cli("setup", "--yes")                   # A was live: saved implicitly, B installed
+        self.assertEqual(self.route_list(), ["b@x.com"])
+        a = self.slot("a@x.com")
+        self.assertTrue(a.get("implicit"))
+        listing = self.run_cli("list").stdout
+        self.assertIn("*", listing)
+
+    def test_adding_an_account_explicitly_makes_it_a_hub_account(self):
+        self.run_cli("setup", "--yes")
+        self.run_cli("switch", self.slot("a@x.com")["name"])      # A live again
+        self.assertEqual(self.run_cli("add", "mine").returncode, 0)
+        self.assertEqual(sorted(self.route_list()), ["a@x.com", "b@x.com"])
+        self.assertFalse(self.slot("a@x.com").get("implicit"))
+
+    # -- remove ------------------------------------------------------------
+    def test_remove_works_on_the_active_slot_and_leaves_the_login_alone(self):
+        self.run_cli("add", "base")
+        before = self.read_live()
+        result = self.run_cli("remove", "base")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.store()["slots"], [])
+        self.assertIsNone(self.store()["active"])
+        self.assertEqual(self.read_live(), before)
+        self.assertIn("unchanged", result.stdout)
+
+    def test_a_removed_account_stays_removed_after_sync(self):
+        self.run_cli("add", "base")
+        self.run_cli("remove", "base")
+        self.run_cli("sync")
+        self.run_cli("usage", "refresh")
+        self.assertEqual(self.store()["slots"], [])
+
+    # -- bare command ------------------------------------------------------
+    def test_running_tokenhunt_with_no_command_lists_accounts(self):
+        self.run_cli("add", "base")
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("a@x.com", result.stdout)
+
+    # -- dead tokens and stale numbers ------------------------------------
+    def test_a_rejected_refresh_token_marks_the_slot_dead(self):
+        self.run_cli("add", "base")
+        self.run_cli("setup", "--yes")
+        self.set_slot("a@x.com", expires_at=PAST)                  # RT_A is unknown to the fake -> rejected
+        result = self.run_cli("usage", "refresh")
+        self.assertIn("needs a new login", result.stderr)
+        data = {s["email"]: s for s in self.list_json()["slots"]}
+        self.assertEqual(data["a@x.com"]["state"], "DEAD")
+        self.assertIn("DEAD", self.run_cli("list").stdout)
+
+    def test_stale_numbers_are_labelled_with_their_age(self):
+        self.run_cli("add", "base")
+        self.run_cli("usage", "refresh")
+        self.set_slot("a@x.com", usage=dict(self.slot("a@x.com")["usage"], fetched_at=int(time.time()) - 3 * 86400))
+        listing = self.run_cli("list").stdout
+        self.assertIn("3d", listing)
+
+    def test_fresh_numbers_show_a_short_age(self):
+        self.run_cli("add", "base")
+        self.run_cli("usage", "refresh")
+        self.assertRegex(self.run_cli("list").stdout, r"\b[0-9]+m\b|\b<1m\b|\b[0-9]+s\b")
+
+    # -- switch no longer writes a dead token ----------------------------
+    def test_switch_refuses_a_slot_whose_refresh_token_is_dead(self):
+        self.run_cli("add", "base")
+        self.run_cli("setup", "--yes")                              # B live, A inactive
+        self.set_slot("a@x.com", expires_at=PAST)
+        before = self.read_live()
+        result = self.run_cli("switch", self.slot("a@x.com")["name"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("needs a new login", result.stderr)
+        self.assertEqual(self.read_live(), before)
+        self.assertEqual(self.slot("a@x.com")["state"] if "state" in self.slot("a@x.com") else "DEAD", "DEAD")
+
+    def test_switch_renews_an_expired_but_valid_slot_and_stores_the_rotation(self):
+        self.run_cli("setup", "--yes")                              # A saved (RT_A), B live
+        self.run_cli("switch", self.slot("a@x.com")["name"])        # A live, B inactive (RT_B)
+        self.set_slot("b@x.com", expires_at=PAST)
+        result = self.run_cli("switch", self.slot("b@x.com")["name"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.read_live()["refreshToken"], "RT_B2")
+        self.assertEqual(self.slot("b@x.com")["refresh_token"], "RT_B2")
+
+    def test_switch_force_still_writes_a_slot_that_cannot_be_renewed(self):
+        self.run_cli("add", "base")
+        self.run_cli("setup", "--yes")
+        self.set_slot("a@x.com", expires_at=PAST)
+        result = self.run_cli("switch", self.slot("a@x.com")["name"], "--force")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.read_live()["accessToken"], "AT_A")
+
+    def test_setup_clears_the_dead_flag_of_a_reissued_account(self):
+        self.run_cli("setup", "--yes")
+        self.set_slot("b@x.com", dead=True)
+        self.run_cli("setup", "--yes")
+        data = {s["email"]: s for s in self.list_json()["slots"]}
+        self.assertNotEqual(data["b@x.com"]["state"], "DEAD")
 
 
 @unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "needs jq and bash")

@@ -120,7 +120,7 @@
         [
             'q' => 'See all your accounts',
             'cmd' => 'tokenhunt list  [--json]',
-            'desc' => "Prints every account slot with its plan, state and the 5h/7d usage from the last refresh. <code>--json</code> prints the same data for scripts (tokens are never included). Slots are stored in <code>~/.config/{$namespace}/accounts.json</code>.",
+            'desc' => "Prints every account slot with its plan, state and the 5h/7d usage from the last refresh. The AGE column says how old those numbers are, and numbers older than an hour hide the reset time so they are not mistaken for live ones. A <code>DEAD</code> state means Anthropic rejected that slot's refresh token: the account needs a new login (ask an admin to Reissue). A <code>*</code> after a name marks a slot saved automatically when you switched; it is not reported to this hub until you claim it with <code>tokenhunt add</code>. Typing <code>tokenhunt</code> alone does the same as <code>list</code>. <code>--json</code> prints the data for scripts (tokens are never included). Slots live in <code>~/.config/{$namespace}/accounts.json</code>.",
             'example' => "tokenhunt list\ntokenhunt list --json",
             'tip' => "Full name: <code>tokenhunt-{$namespace}</code>. The short <code>tokenhunt</code> link is only created when that name is free, so it never replaces another hub's command.",
         ],
@@ -139,9 +139,9 @@
         [
             'q' => 'Switch which account is active',
             'cmd' => 'tokenhunt switch TARGET',
-            'desc' => 'Makes a slot the live Claude Code login. TARGET is an index, name, alias or email. The login you are leaving is saved first (including tokens Claude Code refreshed on its own), and the account label in <code>~/.claude.json</code> follows the switch so <code>/status</code> shows the right account. Restart Claude Code afterwards.',
+            'desc' => 'Makes a slot the live Claude Code login. TARGET is an index, name, alias or email. The login you are leaving is saved first (including tokens Claude Code refreshed on its own), an expired target is renewed first, and the account label in <code>~/.claude.json</code> follows the switch so <code>/status</code> shows the right account. Restart Claude Code afterwards.',
             'example' => "tokenhunt switch work\n# or by index:\ntokenhunt switch 2",
-            'tip' => 'If the current login cannot be identified, the switch is refused so it cannot be lost. Run <code>tokenhunt add NAME</code> first, or pass <code>--force</code>.',
+            'tip' => 'The switch is refused when the current login cannot be identified (so it cannot be lost) or when the target\'s token is dead (so a useless token is never written). Run <code>tokenhunt add NAME</code> first, or pass <code>--force</code> to override.',
         ],
         [
             'q' => 'Give a slot a short alias',
@@ -152,7 +152,7 @@
         [
             'q' => 'Remove an account slot',
             'cmd' => 'tokenhunt remove TARGET',
-            'desc' => 'Deletes a stored slot. The active slot cannot be removed: switch to another one first.',
+            'desc' => 'Deletes a stored slot, including the active one. Removing the active slot only forgets it here: the Claude Code login itself is unchanged.',
             'example' => 'tokenhunt remove old-account',
         ],
         [
@@ -164,7 +164,7 @@
         [
             'q' => 'Reconcile accounts after a manual change',
             'cmd' => 'tokenhunt sync  [--dry-run]',
-            'desc' => 'Stores the live login\'s current tokens in its slot and repairs the account label in <code>~/.claude.json</code> if it points at a different account. <code>--dry-run</code> shows what would change.',
+            'desc' => 'Stores the live login\'s current tokens in its slot and repairs the account label in <code>~/.claude.json</code> if it points at a different account. It never adds a slot: if the live login is not one of yours it tells you to use <code>tokenhunt add</code>. <code>--dry-run</code> shows what would change.',
             'example' => "tokenhunt sync --dry-run\ntokenhunt sync",
         ],
         [
