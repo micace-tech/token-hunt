@@ -144,6 +144,13 @@
             'tip' => 'The switch is refused when the current login cannot be identified (so it cannot be lost) or when the target\'s token is dead (so a useless token is never written). Run <code>tokenhunt add NAME</code> first, or pass <code>--force</code> to override.',
         ],
         [
+            'q' => 'Go back to the account you were using before',
+            'cmd' => 'tokenhunt back',
+            'desc' => 'Returns to the login that was live before your last <code>switch</code> or <code>setup</code>, so you never need to remember its slot name. Run it again to go forward to the account you just left. It renews an expired slot first and refuses a dead one, like <code>switch</code>. Restart Claude Code afterwards.',
+            'example' => "tokenhunt setup      # installs the hub account, saves your own login\ntokenhunt back       # return to your own login",
+            'tip' => 'If another tool such as <code>tok</code> also switches this machine\'s login, switch with the tool that owns the account you are going to, so each tool\'s idea of the active account stays right.',
+        ],
+        [
             'q' => 'Give a slot a short alias',
             'cmd' => 'tokenhunt alias TARGET [ALIAS]',
             'desc' => 'Sets ALIAS as a short name for the slot. Omit ALIAS to clear it.',

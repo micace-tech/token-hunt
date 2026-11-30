@@ -15,6 +15,7 @@ Commands:
   current                  the active slot
   add NAME                 save the Claude login that is active right now
   switch TARGET            make a slot the live Claude Code login
+  back                     return to the login that was live before the last switch
   remove TARGET            delete a slot
   alias TARGET [ALIAS]     set or clear a short name
   usage show|refresh       cached / fresh 5h and 7d usage
@@ -39,7 +40,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 DEFAULT_NS = "token_hunt"
 KEYCHAIN_SERVICE = "Claude Code-credentials"
 OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
@@ -273,6 +274,7 @@ def load_store(ns):
     except (OSError, ValueError):
         data = {}
     data.setdefault("active", None)
+    data.setdefault("previous", None)
     data.setdefault("slots", [])
     return data
 
@@ -551,7 +553,7 @@ def cmd_list(args):
                                        usage_age_seconds=usage_age(s.get("usage"))).items()
                  if k not in ("access_token", "refresh_token")}
                 for i, s in enumerate(store["slots"])]
-        print(json.dumps({"active": store["active"], "slots": safe}, indent=2))
+        print(json.dumps({"active": store["active"], "previous": store.get("previous"), "slots": safe}, indent=2))
         return 0
     if not store["slots"]:
         print("No slots yet. Log in with Claude Code, then: tokenhunt add NAME")
@@ -606,32 +608,47 @@ def cmd_add(args):
     return 0
 
 
-def cmd_switch(args):
-    store = load_store(args.ns)
-    target = find_slot(store, args.target)
-    outgoing = capture_live(args.ns, store, create=True, implicit=True)
-    if outgoing is None and read_live() is not None and not args.force:
+def switch_to(ns, store, target, force):
+    """Make `target` the live login. Remembers the one it replaces for `back`."""
+    outgoing = capture_live(ns, store, create=True, implicit=True)
+    if outgoing is None and read_live() is not None and not force:
         raise Fail("the current Claude login cannot be identified, so switching could lose it. "
                    "Run `tokenhunt add NAME` first, or pass --force.")
     if outgoing is not None:
         store["active"] = outgoing["name"]
     if outgoing is target or (outgoing is not None and same_account(outgoing, target)):
-        save_store(args.ns, store)
+        save_store(ns, store)
         print("%s is already active" % target["name"])
         return 0
     try:
         ensure_fresh(target, False)
     except Fail as error:
-        save_store(args.ns, store)          # keep the outgoing login and any DEAD mark
-        if not args.force:
+        save_store(ns, store)          # keep the outgoing login and any DEAD mark
+        if not force:
             raise Fail("%s: %s. Not switching; pass --force to write it anyway." % (target["name"], error))
-    where, labelled = activate(args.ns, store, target)
-    save_store(args.ns, store)
+    where, labelled = activate(ns, store, target)
+    if outgoing is not None:
+        store["previous"] = outgoing["name"]
+    save_store(ns, store)
     print("switched to %s (%s) -> %s" % (target["name"], target.get("email"), where))
     if not labelled:
         print("note: ~/.claude.json was not updated (not found); /status may show the old label")
     print("Restart Claude Code (a running session can overwrite ~/.claude.json).")
     return 0
+
+
+def cmd_switch(args):
+    store = load_store(args.ns)
+    return switch_to(args.ns, store, find_slot(store, args.target), args.force)
+
+
+def cmd_back(args):
+    store = load_store(args.ns)
+    previous = next((s for s in store["slots"] if s["name"] == store.get("previous")), None)
+    if previous is None:
+        raise Fail("nothing to go back to: no earlier login is remembered "
+                   "(it is recorded when you switch or run setup)")
+    return switch_to(args.ns, store, previous, args.force)
 
 
 def cmd_remove(args):
@@ -641,6 +658,8 @@ def cmd_remove(args):
     store["slots"].remove(target)
     if was_active:
         store["active"] = None
+    if store.get("previous") == target["name"]:
+        store["previous"] = None
     save_store(args.ns, store)
     print("removed %s" % target["name"])
     if was_active:
@@ -775,6 +794,8 @@ def cmd_setup(args):
         store["slots"].append(new_slot)
 
     where, labelled = activate(args.ns, store, new_slot)
+    if saved is not None and saved is not new_slot:
+        store["previous"] = saved["name"]
     save_store(args.ns, store)
     print("installed %s -> %s" % (new_slot.get("email"), where))
     if not labelled:
@@ -957,6 +978,8 @@ def build_parser():
     switch = sub.add_parser("switch")
     switch.add_argument("target")
     switch.add_argument("--force", action="store_true", help="switch even if the current login cannot be saved")
+    back = sub.add_parser("back")
+    back.add_argument("--force", action="store_true", help="go back even if the current login cannot be saved")
     remove = sub.add_parser("remove")
     remove.add_argument("target")
     alias = sub.add_parser("alias")
@@ -979,7 +1002,7 @@ def build_parser():
 
 
 COMMANDS = {"status": cmd_status, "list": cmd_list, "current": cmd_current, "add": cmd_add,
-            "switch": cmd_switch, "remove": cmd_remove, "alias": cmd_alias, "usage": cmd_usage,
+            "switch": cmd_switch, "back": cmd_back, "remove": cmd_remove, "alias": cmd_alias, "usage": cmd_usage,
             "sync": cmd_sync, "route": cmd_route, "setup": cmd_setup}
 
 
