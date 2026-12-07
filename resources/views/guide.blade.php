@@ -22,6 +22,12 @@
             'example' => "tok add work\n# or, to sign into a different account without switching first:\ntok add personal --login",
         ],
         [
+            'q' => 'Add another account without logging out',
+            'cmd' => 'tokenhunt add [NAME] --login',
+            'desc' => 'Prints a sign-in link (and opens it in your browser). Sign in with the account you want to add, paste the code it shows, and the account is saved as a slot. Your current Claude Code login is not touched and is never logged out, so the slot you are using keeps working. Then <code>tokenhunt switch NAME</code> when you want to use it. Use <code>--no-browser</code> to only print the link.',
+            'example' => "tokenhunt add personal --login",
+        ],
+        [
             'q' => 'Switch which account is active',
             'cmd' => 'tok switch TARGET',
             'desc' => "Switches which Claude account is active on this machine. TARGET can be a slot's index, the name you gave it with <code>add</code>, an alias, or its email — whichever's fastest to type.",

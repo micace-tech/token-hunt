@@ -13,7 +13,9 @@ Commands:
   status                   local configuration
   list [--all] [--json]    the accounts this hub owns, with plan and 5h/7d usage
   current                  the active slot
-  add NAME                 save the Claude login that is active right now
+  add NAME [--login]       save the Claude login that is active right now, or with
+                           --login sign a new account in here and save it as a slot
+                           without touching the live login
   switch TARGET            make a slot the live Claude Code login
   back                     return to the login that was live before the last switch
   remove TARGET            delete a slot
@@ -28,17 +30,21 @@ TARGET is a slot's index, name, alias or email.
 Stdlib only; Python 3.8+.
 """
 import argparse
+import base64
 import hashlib
 import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import webbrowser
 
 VERSION = "0.6.0"
 DEFAULT_NS = "token_hunt"
@@ -59,6 +65,16 @@ def api_base():
 
 def token_url():
     return os.environ.get("TOKENHUNT_TOKEN_URL", "https://platform.claude.com/v1/oauth/token")
+
+
+def authorize_url():
+    return os.environ.get("TOKENHUNT_AUTHORIZE_URL", "https://claude.com/cai/oauth/authorize")
+
+
+# Manual (paste-the-code) PKCE callback, the same one the server's connect flow uses.
+LOGIN_REDIRECT_URI = "https://platform.claude.com/oauth/code/callback"
+LOGIN_SCOPES = ["org:create_api_key", "user:profile", "user:inference",
+                "user:sessions:claude_code", "user:mcp_servers", "user:file_upload"]
 
 
 class Fail(Exception):
@@ -187,6 +203,35 @@ def refresh_tokens(refresh_token):
         raise Fail("rate limited by Anthropic, try again shortly")
     if status != 200 or "access_token" not in payload:
         raise Fail("token refresh failed (HTTP %s)" % status)
+    return payload
+
+
+def b64url(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def login_start():
+    """A PKCE attempt: (verifier, state, authorize URL)."""
+    verifier, state = b64url(secrets.token_bytes(32)), b64url(secrets.token_bytes(24))
+    query = urllib.parse.urlencode({
+        "code": "true", "client_id": OAUTH_CLIENT_ID, "response_type": "code",
+        "redirect_uri": LOGIN_REDIRECT_URI, "scope": " ".join(LOGIN_SCOPES),
+        "code_challenge": b64url(hashlib.sha256(verifier.encode()).digest()),
+        "code_challenge_method": "S256", "state": state}, quote_via=urllib.parse.quote)
+    return verifier, state, authorize_url() + "?" + query
+
+
+def exchange_code(code, verifier, state):
+    """Trade a pasted authorization code for tokens."""
+    status, payload = http("POST", token_url(), {"User-Agent": ANTHROPIC_UA}, {
+        "grant_type": "authorization_code", "code": code, "redirect_uri": LOGIN_REDIRECT_URI,
+        "client_id": OAUTH_CLIENT_ID, "code_verifier": verifier, "state": state})
+    if status in (400, 401):
+        raise Fail("Anthropic rejected the code (expired, already used, or copied wrong). Run the command again")
+    if status == 429:
+        raise Fail("rate limited by Anthropic, try again shortly")
+    if status != 200 or "access_token" not in payload:
+        raise Fail("code exchange failed (HTTP %s)" % status)
     return payload
 
 
@@ -601,7 +646,50 @@ def cmd_current(args):
     return 0
 
 
+def cmd_add_login(args):
+    """Sign an account in through the browser and save it as a slot. The live login is left alone."""
+    store = load_store(args.ns)
+    if args.name and any(s["name"].lower() == args.name.lower() for s in store["slots"]):
+        raise Fail("a slot named %r already exists" % args.name)
+    verifier, state, url = login_start()
+    print("Open this link and sign in with the account to add:\n\n  %s\n" % url)
+    if not args.no_browser:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    pasted = input("Paste the code shown after signing in: ").strip()
+    code, _, echoed = pasted.partition("#")
+    if not code:
+        raise Fail("no code pasted")
+    if echoed and echoed != state:
+        raise Fail("the pasted state does not match this login attempt. Run the command again")
+    fresh = exchange_code(code, verifier, state)
+    access, refresh = fresh["access_token"], fresh.get("refresh_token")
+    expires_ms = int(time.time() * 1000) + int(fresh.get("expires_in", 28800)) * 1000
+    identity = identify(access)
+    if identity is None or not (identity.get("email") or identity.get("account_uuid")):
+        raise Fail("signed in, but the account could not be identified")
+    new_slot = slot_from_tokens(access, refresh, expires_ms, (fresh.get("scope") or "").split() or None, identity)
+    existing = next((s for s in store["slots"] if same_account(s, identity)), None)
+    if existing is not None:
+        existing.update({k: new_slot[k] for k in ("access_token", "refresh_token", "expires_at", "scopes")}, dead=False)
+        existing.pop("implicit", None)
+        if args.name and args.name.lower() != existing["name"].lower():
+            existing["name"] = args.name
+        new_slot = existing
+    else:
+        new_slot["name"] = args.name or unique_name(store, (identity.get("email") or "account").split("@")[0])
+        store["slots"].append(new_slot)
+    save_store(args.ns, store)
+    print("saved %s as slot %r. Switch to it with: tokenhunt switch %s" % (
+        new_slot.get("email"), new_slot["name"], new_slot["name"]))
+    return 0
+
+
 def cmd_add(args):
+    if args.login:
+        return cmd_add_login(args)
     store = load_store(args.ns)
     slot = capture_live(args.ns, store, create=True)
     if slot is None:
@@ -986,6 +1074,8 @@ def build_parser():
     sub.add_parser("current")
     add = sub.add_parser("add")
     add.add_argument("name", nargs="?", default="")
+    add.add_argument("--login", action="store_true", help="sign an account in via the browser instead of saving the live login")
+    add.add_argument("--no-browser", action="store_true", help="with --login: only print the link")
     switch = sub.add_parser("switch")
     switch.add_argument("target")
     switch.add_argument("--force", action="store_true", help="switch even if the current login cannot be saved")

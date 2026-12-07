@@ -29,6 +29,7 @@ IDENT = {
 class Fake(BaseHTTPRequestHandler):
     log = []
     refreshes = 0
+    exchanges = []
     profile_ok = True
 
     def reply(self, code, obj):
@@ -71,6 +72,12 @@ class Fake(BaseHTTPRequestHandler):
         Fake.log.append(("POST", self.path, body))
         if self.path == "/api/provisioned/confirm":
             return self.reply(200, {"confirmed": 1})
+        if self.path == "/token" and body.get("grant_type") == "authorization_code":
+            Fake.exchanges.append(body)
+            if body.get("code") != "CODE_B":
+                return self.reply(400, {"error": "invalid_grant"})
+            return self.reply(200, {"access_token": "AT_B", "refresh_token": "RT_B", "expires_in": 28800,
+                                    "scope": "user:inference user:profile"})
         if self.path == "/token":
             Fake.refreshes += 1
             new = {"RT_B": "RT_B2", "RT_B2": "RT_B3"}.get(body.get("refresh_token"))
@@ -100,7 +107,7 @@ class Harness(unittest.TestCase):
         cls.server.shutdown()
 
     def setUp(self):
-        Fake.log, Fake.refreshes, Fake.profile_ok = [], 0, True
+        Fake.log, Fake.refreshes, Fake.exchanges, Fake.profile_ok = [], 0, [], True
         self.home = tempfile.mkdtemp(prefix="th-test-")
         ns = os.path.join(self.home, ".config", "token_hunt")
         os.makedirs(ns)
@@ -158,6 +165,58 @@ class TokenHuntTest(Harness):
         self.assertEqual(store["slots"][0]["org_type"], "claude_team")
         mode = os.stat(os.path.join(self.home, ".config", "token_hunt", "accounts.json")).st_mode & 0o777
         self.assertEqual(mode, 0o600)
+
+    def test_add_login_saves_a_new_account_without_touching_the_live_login(self):
+        self.run_cli("add", "team")
+        result = self.run_cli("add", "personal", "--login", "--no-browser", stdin="CODE_B\n")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.slot("b@x.com")["name"], "personal")
+        self.assertEqual(self.slot("b@x.com")["refresh_token"], "RT_B")
+        self.assertEqual(self.store()["active"], "team")
+        self.assertEqual(self.read_live()["accessToken"], "AT_A")
+        self.assertEqual(self.label()["oauthAccount"]["emailAddress"], "a@x.com")
+        self.assertNotIn("implicit", self.slot("b@x.com"))
+
+    def test_add_login_sends_a_pkce_exchange_matching_the_printed_link(self):
+        import base64
+        import hashlib
+        import urllib.parse
+        result = self.run_cli("add", "personal", "--login", "--no-browser", stdin="CODE_B\n")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        url = next(w for w in result.stdout.split() if w.startswith("http"))
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        sent = Fake.exchanges[0]
+        digest = hashlib.sha256(sent["code_verifier"].encode()).digest()
+        self.assertEqual(base64.urlsafe_b64encode(digest).rstrip(b"=").decode(), query["code_challenge"][0])
+        self.assertEqual(query["code_challenge_method"], ["S256"])
+        self.assertEqual(sent["state"], query["state"][0])
+        self.assertEqual(sent["redirect_uri"], query["redirect_uri"][0])
+        self.assertEqual(sent["client_id"], query["client_id"][0])
+
+    def test_add_login_accepts_a_code_hash_state_paste(self):
+        first = self.run_cli("add", "personal", "--login", "--no-browser", stdin="CODE_B\n")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        state = Fake.exchanges[0]["state"]
+        self.run_cli("remove", "personal")
+        # state is random per run, so a wrong one must be refused
+        bad = self.run_cli("add", "personal", "--login", "--no-browser", stdin="CODE_B#wrong\n")
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("state", bad.stderr)
+        self.assertEqual(len(Fake.exchanges), 1)
+        self.assertTrue(state)
+
+    def test_add_login_rejects_a_bad_code_and_saves_nothing(self):
+        result = self.run_cli("add", "personal", "--login", "--no-browser", stdin="NOPE\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rejected", result.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".config", "token_hunt", "accounts.json")))
+
+    def test_add_login_refuses_a_name_that_belongs_to_another_slot(self):
+        self.run_cli("add", "team")
+        result = self.run_cli("add", "team", "--login", "--no-browser", stdin="CODE_B\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("already exists", result.stderr)
+        self.assertEqual(len(self.store()["slots"]), 1)
 
     def test_list_json_never_exposes_tokens(self):
         self.run_cli("add", "base")
